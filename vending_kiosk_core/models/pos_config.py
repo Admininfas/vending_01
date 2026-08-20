@@ -16,6 +16,51 @@ _logger = logging.getLogger(__name__)
 class PosConfig(models.Model):
     _inherit = 'pos.config'
 
+    def _vending_real_stock_by_slot(self, slots):
+        """
+        Retorna {slot_id: stock_disponible_real} leyendo stock.quant.
+
+        Por qué no se usa el campo almacenado ``current_stock``: su ``@api.depends``
+        solo cubre ``location_id`` y ``product_tmpl_id``, no las cantidades de stock.
+        Odoo por lo tanto nunca lo recalcula solo cuando el stock se mueve, y queda
+        desactualizado cada vez que el movimiento ocurre por una vía que no dispara
+        los hooks de ``stock.quant`` — típicamente el picking de la venta, que valida
+        con ``button_validate()``. El síntoma es que al vender la última unidad el
+        slot sigue figurando en 1 y el producto agotado se sigue publicando.
+
+        Por qué tampoco se fuerza aquí un ``_compute_current_stock()``: al ser un
+        campo almacenado, recalcularlo ESCRIBE en la base. Los callers de este helper
+        corren en el poll del kiosko (cada 3 segundos), y escribir en cada lectura es
+        exactamente lo que provocaba el ``SerializationFailure`` corregido en 3f63cb7.
+
+        Leer los quants es de solo lectura y además resuelve todos los slots en una
+        sola query, en lugar de la query por slot que hacía el compute.
+        """
+        result = {}
+        if not slots:
+            return result
+
+        location_ids = slots.mapped('location_id').ids
+        if not location_ids:
+            return result
+
+        stock_by_key = {}
+        for quant in self.env['stock.quant'].sudo().search([
+            ('location_id', 'in', location_ids),
+        ]):
+            key = (quant.location_id.id, quant.product_id.product_tmpl_id.id)
+            stock_by_key[key] = stock_by_key.get(key, 0.0) + quant.available_quantity
+
+        for slot in slots:
+            if not slot.location_id or not slot.product_tmpl_id:
+                result[slot.id] = 0.0
+                continue
+            result[slot.id] = stock_by_key.get(
+                (slot.location_id.id, slot.product_tmpl_id.id), 0.0
+            )
+
+        return result
+
     def get_vending_catalog_data(self):
         """
         Retorna datos de catálogo vending ordenados por menor code de slot.
@@ -44,7 +89,11 @@ class PosConfig(models.Model):
             ('location_id', '!=', False),
         ], order='code, id')
 
-        slots_with_stock = all_slots.filtered(lambda s: s.current_stock > 0 and s.product_tmpl_id)
+        real_stock = self._vending_real_stock_by_slot(all_slots)
+
+        slots_with_stock = all_slots.filtered(
+            lambda s: s.product_tmpl_id and real_stock.get(s.id, 0.0) > 0
+        )
         company_id = self.company_id.id
 
         product_slots = {}
@@ -65,7 +114,7 @@ class PosConfig(models.Model):
             product_slots[product_id].append({
                 'code': slot.code,
                 'name': slot.name,
-                'stock': slot.current_stock,
+                'stock': real_stock.get(slot.id, 0.0),
             })
 
         sorted_product_ids = sorted(
@@ -183,16 +232,30 @@ class PosConfig(models.Model):
         if self.vending_machine_id.is_fault_blocked:
             return self.env['vending.slot'].browse()
         
-        slots = self.env['vending.slot'].search([
+        # El filtro/orden por stock se resuelve contra el stock real de stock.quant
+        # y no contra la columna almacenada current_stock, que puede estar
+        # desactualizada (ver _vending_real_stock_by_slot). Elegir el slot por el
+        # valor viejo puede mandar a despachar de un slot ya vacío.
+        candidate_slots = self.env['vending.slot'].search([
             ('machine_id', '=', self.vending_machine_id.id),
             ('product_tmpl_id', '=', product_tmpl_id),
             ('is_active', '=', True),
             ('is_fault_blocked', '=', False),
             ('location_id', '!=', False),
-            ('current_stock', '>', 0),
-        ], order='current_stock desc', limit=1)
-        
-        return slots
+        ])
+
+        real_stock = self._vending_real_stock_by_slot(candidate_slots)
+        slots_with_stock = candidate_slots.filtered(
+            lambda s: real_stock.get(s.id, 0.0) > 0
+        )
+        if not slots_with_stock:
+            return self.env['vending.slot'].browse()
+
+        best_slot = max(
+            slots_with_stock,
+            key=lambda s: (real_stock.get(s.id, 0.0), -s.code),
+        )
+        return best_slot
 
     def get_slots_for_product(self, product_tmpl_id):
         """
@@ -207,20 +270,23 @@ class PosConfig(models.Model):
         if self.vending_machine_id.is_fault_blocked:
             return []
         
+        # Mismo criterio que get_best_slot_for_product: stock real, no la columna
+        # almacenada current_stock (ver _vending_real_stock_by_slot).
         slots = self.env['vending.slot'].search([
             ('machine_id', '=', self.vending_machine_id.id),
             ('product_tmpl_id', '=', product_tmpl_id),
             ('is_active', '=', True),
             ('is_fault_blocked', '=', False),
             ('location_id', '!=', False),
-            ('current_stock', '>', 0),
         ], order='code')
-        
+
+        real_stock = self._vending_real_stock_by_slot(slots)
+
         return [{
             'code': slot.code,
             'name': slot.name,
-            'stock': slot.current_stock,
-        } for slot in slots]
+            'stock': real_stock.get(slot.id, 0.0),
+        } for slot in slots if real_stock.get(slot.id, 0.0) > 0]
 
     def get_all_product_slots(self):
         """
