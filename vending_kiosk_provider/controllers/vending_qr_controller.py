@@ -303,9 +303,18 @@ class VendingQrController(http.Controller):
                 'error_code': 'SLOT_DISABLED',
             }
 
-        # Verificar que el slot tenga stock disponible
-        if not slot.current_stock or not slot.is_active:
-            _logger.error(f"[QR CREATE] ✗ Sin stock: current_stock={slot.current_stock}, is_active={slot.is_active}")
+        # Verificar que el slot tenga stock disponible.
+        # Se usa el stock real de stock.quant y no la columna almacenada
+        # current_stock, que puede estar desactualizada (ver
+        # pos_config._vending_real_stock_by_slot). Confiar en el valor viejo acá
+        # deja pasar la compra de un slot ya vacío: se le cobra al cliente y el
+        # despacho falla.
+        slot_real_stock = pos_config._vending_real_stock_by_slot(slot).get(slot.id, 0.0)
+        if slot_real_stock <= 0 or not slot.is_active:
+            _logger.error(
+                f"[QR CREATE] ✗ Sin stock: stock_real={slot_real_stock}, "
+                f"current_stock={slot.current_stock}, is_active={slot.is_active}"
+            )
             return {'error': f'Lo sentimos, el producto "{product_tmpl.display_name}" no tiene stock disponible en este momento. Por favor, seleccione otro producto.'}
 
         # Obtener variante del producto

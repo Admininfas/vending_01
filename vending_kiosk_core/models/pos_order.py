@@ -1091,7 +1091,23 @@ class PosOrder(models.Model):
                 _logger.debug(f"Validando entrega")
                 picking.button_validate()
                 _logger.info(f"Picking validado: {picking.name}")
-                
+
+                # FORZAR recálculo de current_stock del slot vendido.
+                # current_stock es un campo almacenado cuyo @api.depends solo cubre
+                # location_id y product_tmpl_id: NO incluye las cantidades de stock.
+                # Odoo por lo tanto nunca lo recalcula solo cuando el picking mueve
+                # el stock, y button_validate() omite los hooks de write/unlink de
+                # stock.quant que harían el recálculo manual.
+                # Sin esto la notificación de abajo publica el catálogo leyendo el
+                # stock previo: al vender la última unidad el slot queda en 1 y el
+                # producto agotado sigue visible en el kiosko.
+                slot_in_company = env_in_company['vending.slot'].browse(slot.id)
+                slot_in_company._compute_current_stock()
+                _logger.debug(
+                    f"current_stock recalculado para slot {slot.name}: "
+                    f"{slot_in_company.current_stock}"
+                )
+
                 # FORZAR notificación bus de productos
                 # button_validate() puede usar contexto especial que omite hooks de write/unlink
                 # Por eso notificamos explícitamente aquí
